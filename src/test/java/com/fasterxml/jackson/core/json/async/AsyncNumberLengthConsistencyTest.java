@@ -37,6 +37,15 @@ class AsyncNumberLengthConsistencyTest
                     .build())
             .build();
 
+    // Same constraints, but accepting a leading '+' so the plus-signed entry point
+    // can be exercised.
+    private final JsonFactory STRICT_PLUS_F = new JsonFactoryBuilder()
+            .streamReadConstraints(StreamReadConstraints.builder()
+                    .maxNumberLength(MAX_NUM_LEN)
+                    .build())
+            .enable(JsonReadFeature.ALLOW_LEADING_PLUS_SIGN_FOR_NUMBERS)
+            .build();
+
     /**
      * Streams the integer portion of a number across many chunks. Asserts that
      * {@link StreamConstraintsException} is raised promptly once the accumulated
@@ -368,6 +377,33 @@ class AsyncNumberLengthConsistencyTest
     }
 
     /**
+     * Boundary guard against over-eagerness at the {@code _start*Number()} suspension
+     * exits: exactly {@code maxNumberLength} digits in the first chunk must still be
+     * accepted, for all three entry points -- proving the sign is excluded from the
+     * validated length. Regression for the leading-'+' case, where the buffered sign
+     * used to be counted as a digit (only {@code '-'} was accounted for) and a number
+     * within the limit was therefore rejected.
+     */
+    @Test
+    void startNumber_firstChunkAtLimit_parsesCleanly() throws Exception {
+        _verifyFirstChunkAccepted(STRICT_F, "{\"v\":", "", MAX_NUM_LEN);
+        _verifyFirstChunkAccepted(STRICT_F, "{\"v\":", "-", MAX_NUM_LEN);
+        _verifyFirstChunkAccepted(STRICT_PLUS_F, "{\"v\":", "+", MAX_NUM_LEN);
+    }
+
+    /**
+     * Same boundary, but the value is terminated by {@code endOfInput()} instead of a
+     * closing curly: exercises the {@code MINOR_NUMBER_INTEGER_DIGITS} end-of-input
+     * branch, which likewise must not count a buffered leading sign as a digit.
+     */
+    @Test
+    void startNumber_atLimitThenEndOfInput_parsesCleanly() throws Exception {
+        _verifyAtLimitAcceptedAtEndOfInput(STRICT_F, "{\"v\":", "", MAX_NUM_LEN);
+        _verifyAtLimitAcceptedAtEndOfInput(STRICT_F, "{\"v\":", "-", MAX_NUM_LEN);
+        _verifyAtLimitAcceptedAtEndOfInput(STRICT_PLUS_F, "{\"v\":", "+", MAX_NUM_LEN);
+    }
+
+    /**
      * Drains {@code preamble} to starvation, then feeds a single chunk made of
      * {@code signPrefix} followed by {@code digitCount} digits (well over
      * {@code maxNumberLength}) and requires {@link StreamConstraintsException} to be raised
@@ -413,12 +449,89 @@ class AsyncNumberLengthConsistencyTest
                         "Unexpected message: " + msg);
                 assertTrue(msg.contains("exceeds the maximum allowed"),
                         "Unexpected message: " + msg);
+                // The buffered sign must be excluded from the validated length: the
+                // reported figure is the digit count, not digitCount+1.
+                assertTrue(msg.contains("(" + digitCount + ")"),
+                        "Validated length should be the digit count " + digitCount
+                                + " (sign '" + signPrefix + "' excluded); message was: " + msg);
                 assertEquals(1, chunksFed,
                         "Expected rejection while consuming the first chunk of " + digitCount
                                 + " digits (prefix '" + signPrefix + "'), but it only fired after "
                                 + chunksFed + " chunks: the number-start entry point is not"
                                 + " validating accumulated length");
             }
+        }
+    }
+
+    private static String _digits(int count) {
+        StringBuilder sb = new StringBuilder(count);
+        for (int i = 0; i < count; i++) {
+            sb.append((char) ('1' + (i % 9)));
+        }
+        return sb.toString();
+    }
+
+    /**
+     * Feeds {@code preamble + signPrefix + digitCount} digits as ONE chunk with no value
+     * terminator: the {@code _start*Number()} digit loop runs out of input and validates
+     * on its suspension exit. With {@code digitCount == maxNumberLength} that validation
+     * must pass (sign excluded), and the value must then parse to the exact text once the
+     * terminator arrives.
+     */
+    private void _verifyFirstChunkAccepted(JsonFactory f, String preamble, String sign,
+            int digitCount) throws Exception
+    {
+        final String number = sign + _digits(digitCount);
+        byte[] chunk = utf8Bytes(preamble + number);
+
+        try (JsonParser ap = f.createNonBlockingByteArrayParser()) {
+            ByteArrayFeeder feeder = (ByteArrayFeeder) ap;
+            feeder.feedInput(chunk, 0, chunk.length);
+
+            assertEquals(JsonToken.START_OBJECT, ap.nextToken());
+            assertEquals(JsonToken.FIELD_NAME, ap.nextToken());
+            // Exactly at the limit: must suspend, not throw.
+            assertEquals(JsonToken.NOT_AVAILABLE, ap.nextToken(),
+                    "Number of exactly maxNumberLength digits (sign '" + sign
+                            + "') must not be rejected at the streaming suspension");
+
+            byte[] tail = utf8Bytes("}");
+            feeder.feedInput(tail, 0, tail.length);
+            feeder.endOfInput();
+
+            assertEquals(JsonToken.VALUE_NUMBER_INT, ap.nextToken());
+            assertEquals(number, ap.getText());
+            assertEquals(JsonToken.END_OBJECT, ap.nextToken());
+        }
+    }
+
+    /**
+     * Variant of {@link #_verifyFirstChunkAccepted} that closes the value with
+     * {@code endOfInput()} rather than a terminator character, so the number is completed
+     * through the {@code MINOR_NUMBER_INTEGER_DIGITS} end-of-input branch.
+     */
+    private void _verifyAtLimitAcceptedAtEndOfInput(JsonFactory f, String preamble,
+            String sign, int digitCount) throws Exception
+    {
+        final String number = sign + _digits(digitCount);
+        byte[] chunk = utf8Bytes(preamble + number);
+
+        try (JsonParser ap = f.createNonBlockingByteArrayParser()) {
+            ByteArrayFeeder feeder = (ByteArrayFeeder) ap;
+            feeder.feedInput(chunk, 0, chunk.length);
+
+            assertEquals(JsonToken.START_OBJECT, ap.nextToken());
+            assertEquals(JsonToken.FIELD_NAME, ap.nextToken());
+            assertEquals(JsonToken.NOT_AVAILABLE, ap.nextToken(),
+                    "Number of exactly maxNumberLength digits (sign '" + sign
+                            + "') must not be rejected at the streaming suspension");
+
+            feeder.endOfInput();
+
+            assertEquals(JsonToken.VALUE_NUMBER_INT, ap.nextToken(),
+                    "Number of exactly maxNumberLength digits (sign '" + sign
+                            + "') must not be rejected at end-of-input");
+            assertEquals(number, ap.getText());
         }
     }
 }

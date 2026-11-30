@@ -361,7 +361,9 @@ public abstract class NonBlockingUtf8JsonParserBase
             // Fine: just need to ensure we have value fully defined
             {
                 int len = _textBuffer.getCurrentSegmentSize();
-                if (_numberNegative) {
+                // As in `_finishNumberIntegralPart()`: a buffered leading sign ('-' or,
+                // with `ALLOW_LEADING_PLUS_SIGN_FOR_NUMBERS`, '+') is not part of the length
+                if (_hasLeadingSign(_textBuffer.getBufferWithoutReset(), len)) {
                     --len;
                 }
                 _setIntLength(len);
@@ -1691,7 +1693,12 @@ public abstract class NonBlockingUtf8JsonParserBase
     }
 
     protected JsonToken _finishNumberIntegralPart(char[] outBuf, int outPtr) throws IOException {
-        int negMod = _numberNegative ? -1 : 0;
+        // NOTE: a leading sign is buffered along with the digits, but is not part of
+        // the number's length. `_numberNegative` only covers '-'; a leading '+' (legal
+        // when `ALLOW_LEADING_PLUS_SIGN_FOR_NUMBERS` is enabled) is buffered as well,
+        // so derive the offset from buffered content to avoid over-counting by one
+        // (which would make length validation reject a number that is within limit).
+        int negMod = _hasLeadingSign(outBuf, outPtr) ? -1 : 0;
 
         while (true) {
             if (_inputPtr >= _inputEnd) {
@@ -3007,6 +3014,20 @@ public abstract class NonBlockingUtf8JsonParserBase
     /* Internal methods, other
     /**********************************************************************
      */
+
+    /**
+     * Helper for telling whether buffered number content starts with a sign character,
+     * which is retained in the buffer but does not count towards the number's length.
+     * Covers both '-' and the leading '+' allowed by
+     * {@code JsonReadFeature.ALLOW_LEADING_PLUS_SIGN_FOR_NUMBERS}.
+     */
+    private boolean _hasLeadingSign(final char[] outBuf, final int outPtr) {
+        if (outPtr < 1 || outBuf == null || outBuf.length < 1) {
+            return false;
+        }
+        final char c = outBuf[0];
+        return (c == '-') || (c == '+');
+    }
 
     private void _setIntLength(final int len) throws StreamConstraintsException {
         _streamReadConstraints.validateIntegerLength(len);
